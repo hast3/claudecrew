@@ -12,7 +12,10 @@ const { spawn, execFile, execFileSync } = require('child_process');
 const { createUsage } = require('./lib/usage');
 const changes = require('./lib/changes');
 const activity = require('./lib/activity');
+const progress = require('./lib/progress');
 const watchdog = require('./lib/watchdog');
+const external = require('./lib/external');
+const apimodel = require('./lib/apimodel');
 const { createRootWatch } = require('./lib/rootwatch');
 const credentials = require('./lib/credentials');
 const localCfg = require('./lib/local-config');
@@ -27,6 +30,7 @@ const { createProcWatch } = require('./lib/procs');
 const { checkPage } = require('./lib/check');
 const { createPreviews } = require('./lib/previews');
 const freezer = require('./lib/freeze');
+const aiconnect = require('./lib/aiconnect');
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'data');
@@ -163,11 +167,14 @@ function loadConfig() {
     model: s.model || null,
     claudePath: s.claudePath || null,
     budget: s.budget || {},
+    flightdeck: !!s.flightdeck, // load the bundled Flightdeck plugin (plugins/flightdeck) into every agent run
     cloudflare: loadCloudflare(raw.cloudflare),
   };
   const agents = (raw.agents || []).map((a) => {
     const id = String(a.id || '').toLowerCase();
     if (!ID_RE.test(id) || id === 'all') throw new Error(`Bad agent id "${a.id}" (use lowercase letters, digits, dashes; "all" is reserved)`);
+    if (a.kind === 'external' && !/^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1)[:\/])/i.test(String(a.webhookUrl || ''))) throw new Error(`Agent "${id}" is kind "external" and needs a "webhookUrl" starting with https://`);
+    if (a.kind === 'api') apimodel.validate({ ...a, id });
     return { ...a, id, name: a.name || id, cwd: path.resolve(ROOT, a.cwd || '.') };
   });
   if (!agents.length) throw new Error('crew.config.json has no agents');
@@ -553,17 +560,35 @@ function agentInfo(a) {
     id: a.id, name: a.name, emoji: a.emoji || '🤖', color: a.color || null,
     goal: a.goal || '', instructions: a.instructions || '', limits: a.limits || '',
     description: a.description || '', cwd: a.cwd, missing: !!a.missing,
-    status: r.status, activity: r.activity, queued: r.queue.length,
+    progress: progress.get(DATA_DIR, a.id),
+    status: r.status, activity: r.activity, queued: r.queue.length, waitReason: r.status === 'queued' ? waitReason(a) : '',
     hasSession: !!state.sessions[a.id], resetPending: r.resetPending,
     needsYou: r.needsYou,
     model: state.models[a.id] || null,
     defaultModel: a.model || settings.model || null,
+    apiModels: a.kind === 'api' ? apimodel.modelsFor(a) : null,
     lastModel: r.lastModel,
     paused: !!state.pausedAll,
     avatar: fs.existsSync(path.join(__dirname, 'public', 'avatars', a.id + '.png')),
   };
 }
 function broadcastAgent(a) { broadcast('agent', agentInfo(a)); }
+
+// Push progress changes (tools/progress.js writes files) and expiry to the page.
+function progressTick() {
+  for (const a of agents) {
+    const r = runtime[a.id];
+    if (!r) continue;
+    const key = JSON.stringify(progress.get(DATA_DIR, a.id));
+    if (key !== r.progKey) { r.progKey = key; broadcastAgent(a); }
+  }
+}
+try {
+  fs.mkdirSync(progress.dirOf(DATA_DIR), { recursive: true });
+  let progTimer = null;
+  fs.watch(progress.dirOf(DATA_DIR), () => { clearTimeout(progTimer); progTimer = setTimeout(progressTick, 150); });
+} catch {}
+setInterval(progressTick, 30000).unref();
 
 // Heavy programs (Python, Game.exe, anything over 200 MB) and which agent owns them.
 const procWatch = createProcWatch({
@@ -636,6 +661,16 @@ function groupFull(a) {
   if (!g) return false;
   const cap = Math.max(1, Number(settings.groupCaps[g]) || settings.maxConcurrent);
   return agents.filter((x) => groupOf(x) === g && runtime[x.id].busy).length >= cap;
+}
+// Why a queued agent is not running yet, in plain words ('' when nothing blocks it).
+function waitReason(a) {
+  const r = runtime[a.id];
+  if (r.busy || !r.queue.length || state.pausedAll || !groupFull(a)) return '';
+  if (r.queue.some((q) => q.urgent)) return '';
+  const g = groupOf(a);
+  const cap = Math.max(1, Number(settings.groupCaps[g]) || settings.maxConcurrent);
+  const who = agents.filter((x) => groupOf(x) === g && runtime[x.id].busy).map((x) => '@' + x.id);
+  return `waiting on ${who.join(', ')} (group at ${who.length} of ${cap})`;
 }
 
 // Starts queued work, unless the budget guard says to hold it.
@@ -863,6 +898,8 @@ function launch(a, item, isRetry, snapP) {
     pump();
     return;
   }
+  if (a.kind === 'external') return launchExternal(a, item);
+  if (a.kind === 'api') return launchApi(a, item);
   r.activity = 'Thinking…';
   broadcastAgent(a);
 
@@ -897,6 +934,8 @@ function launch(a, item, isRetry, snapP) {
   const allow = [...(a.allowedTools || []), ...(state.alwaysAllow?.[a.id] || []), ...(item.allow || []), ...(mcpConf ? mcpConf.allow : [])];
   if (allow.length) args.push('--allowedTools', ...allow);
   if (mcpConf) args.push('--mcp-config', mcpConf.file);
+  const flightdeckDir = path.join(ROOT, 'plugins', 'flightdeck');
+  if (settings.flightdeck && fs.existsSync(path.join(flightdeckDir, '.claude-plugin', 'plugin.json'))) args.push('--plugin-dir', flightdeckDir);
   // The guard hook refuses a short list of risky actions (lib/guard.js); approvals pass its rules back in.
   args.push('--settings', GUARD_SETTINGS);
   const guardLog = path.join(GUARD_DIR, `${a.id}.jsonl`);
@@ -1122,6 +1161,7 @@ ${state.carry[a.id]}]
           ms: resultEvents.reduce((s, e) => s + (e.duration_ms || 0), 0),
           costUSD: resultEvents.reduce((s, e) => s + (e.total_cost_usd || 0), 0),
           turns: resultEvents.reduce((s, e) => s + (e.num_turns || 0), 0),
+          tokens: resultEvents.reduce((s, e) => { const u = e.usage || {}; return s + (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.output_tokens || 0); }, 0),
         } : undefined,
       });
       r.needsYou = needs ? { text: needs, msgId: m.id } : null;
@@ -1154,6 +1194,7 @@ ${state.carry[a.id]}]
 
     r.status = r.queue.length ? 'queued' : 'idle';
     r.activity = '';
+    progress.clear(DATA_DIR, a.id);
     broadcastAgent(a);
     try { autos.turnEnded(a.id, !!result && !result.isError, item.hop || 0); } catch {}
     pump();
@@ -1162,9 +1203,127 @@ ${state.carry[a.id]}]
   proc.on('close', (code) => finish(code));
 }
 
+// ---- external agents (a bot woken by a webhook; see lib/external.js)
+const externalSecrets = {};
+const inboundLimiter = external.createLimiter();
+for (const a of agents) {
+  if (a.kind !== 'external') continue;
+  externalSecrets[a.id] = external.loadSecrets(ROOT, a.id);
+  console.log(`  External agent @${a.id}: replies go to /api/inbound; its token is in secrets/${a.id}.json`);
+}
+function inboundUrl() {
+  return cf?.hostname ? `https://${cf.hostname}/api/inbound` : `http://localhost:${settings.port}/api/inbound`;
+}
+function recentChat(n) {
+  return history.filter((m) => m.kind === 'chat' && m.text).slice(-n).map((m) => {
+    const who = m.from === 'user' ? settings.userName : (byId[m.from]?.name || m.from || '?');
+    return `${who}: ${trunc(m.text, 400)}`;
+  }).join('\n');
+}
+// Same posting a Claude agent's finished run gets: handoffs, ask blocks, phone notice.
+function postExternalReply(a, text, item) {
+  const asked = parseAskBlocks(text);
+  const delivered = deliverHandoffs(a, asked.text, item.hop || 0, item);
+  const needs = asked.asks.length ? asked.asks[0].q : '';
+  const m = post({ from: a.id, text: delivered.show || '(no reply)', to: delivered.targets, hop: item.hop, needs: needs || undefined });
+  runtime[a.id].needsYou = needs ? { text: needs, msgId: m.id } : null;
+  const before = asks.length;
+  if (item.fromId === 'user') asks = asks.filter((x) => x.agent !== a.id);
+  for (const k of asked.asks) addAsk(a.id, m.id, k.q, k.options);
+  if (asked.asks.length || asks.length !== before) saveAsks();
+  notifyPhone(a, m);
+  try { autos.replied(a.id, String(text || ''), delivered.targets, item.hop || 0); } catch {}
+}
+function launchExternal(a, item) {
+  const r = runtime[a.id];
+  const runId = crypto.randomBytes(6).toString('hex');
+  let done = false;
+  const minutes = a.replyTimeoutMin || 20;
+  const timer = setTimeout(() => end({ error: `${a.name} did not answer within ${minutes} minutes.` }), minutes * 60e3);
+  function end(res) {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    if (r.external?.runId === runId) r.external = null;
+    running--;
+    r.busy = false;
+    try { rootWatch.end(a.id); } catch {}
+    if (res.stopped) post({ kind: 'system', text: `${a.name} was stopped.`, from: a.id });
+    else if (res.error) { const m = post({ kind: 'error', from: a.id, text: res.error }); notifyPhone(a, m); }
+    else postExternalReply(a, res.text, item);
+    r.status = r.queue.length ? 'queued' : 'idle';
+    r.activity = '';
+    broadcastAgent(a);
+    try { autos.turnEnded(a.id, !res.error && !res.stopped, item.hop || 0); } catch {}
+    pump();
+  }
+  r.external = { runId, end };
+  r.activity = 'Sending to ' + a.name + '…';
+  broadcastAgent(a);
+  const secrets = externalSecrets[a.id] || {};
+  const callbackUrl = inboundUrl();
+  const team = agents.filter((t) => t.id !== a.id).map((t) => `- @${t.id} (${t.name}): ${t.description || 'no description'}`).join('\n');
+  const header = item.fromId === 'user' ? `from ${settings.userName}` : `from @${item.fromId} (${item.fromName}), a teammate`;
+  const message = external.buildMessage({
+    agent: a, userName: settings.userName, header, text: item.text, team, callbackUrl, runId,
+    recent: recentChat(a.contextMessages || 12),
+  });
+  external.callWebhook(a, secrets, { [a.webhookField || 'message']: message, agent: a.id, runId, callbackUrl })
+    .then(() => { if (!done) { r.activity = 'Waiting for ' + a.name + '…'; broadcastAgent(a); } })
+    .catch((e) => end({ error: `Couldn't reach ${a.name}: ${e.message}` }));
+}
+// An AI model reached over an OpenAI-compatible API (lib/apimodel.js). Chat only.
+function launchApi(a, item) {
+  const r = runtime[a.id];
+  const ctl = new AbortController();
+  let done = false;
+  const minutes = a.replyTimeoutMin || 5;
+  const timer = setTimeout(() => ctl.abort(), minutes * 60e3);
+  function end(res) {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    r.external = null;
+    running--;
+    r.busy = false;
+    try { rootWatch.end(a.id); } catch {}
+    if (res.stopped) post({ kind: 'system', text: `${a.name} was stopped.`, from: a.id });
+    else if (res.error) { const m = post({ kind: 'error', from: a.id, text: res.error }); notifyPhone(a, m); }
+    else postExternalReply(a, res.text, item);
+    r.status = r.queue.length ? 'queued' : 'idle';
+    r.activity = '';
+    broadcastAgent(a);
+    try { autos.turnEnded(a.id, !res.error && !res.stopped, item.hop || 0); } catch {}
+    pump();
+  }
+  r.external = { runId: 'api', end: (x) => { ctl.abort(); end(x); } };
+  r.activity = 'Asking ' + a.name + '…';
+  broadcastAgent(a);
+  const team = agents.filter((t) => t.id !== a.id).map((t) => `- @${t.id} (${t.name}): ${t.description || 'no description'}`).join('\n');
+  const header = item.fromId === 'user' ? `from ${settings.userName}` : `from @${item.fromId} (${item.fromName}), a teammate`;
+  const recent = recentChat(a.contextMessages || 12);
+  const user = `${recent ? `Recent chat, oldest first (you do not remember earlier runs):\n${recent}\n\n` : ''}Message ${header}:\n${item.text}`;
+  apimodel.chat(state.models[a.id] ? { ...a, model: state.models[a.id] } : a, ROOT, apimodel.buildSystem({ agent: a, userName: settings.userName, team }), user, ctl.signal)
+    .then((text) => end({ text }))
+    .catch((e) => end({ error: ctl.signal.aborted ? `${a.name} did not answer within ${minutes} minutes.` : `${a.name}: ${e.message}` }));
+}
+// A bot's answer arrives here. Returns { ok } or { error, status }.
+function receiveInbound(token, body) {
+  const a = agents.find((x) => x.kind === 'external' && external.tokenMatches(token, externalSecrets[x.id]?.inboundToken));
+  if (!a) return { status: 401, error: 'bad token' };
+  const text = String(body.text || '').trim();
+  if (!text) return { status: 400, error: 'text is required' };
+  const r = runtime[a.id];
+  if (r.external && (!body.runId || body.runId === r.external.runId)) { r.external.end({ text }); return { ok: true }; }
+  // Nothing was waiting (late answer, or the bot spoke up on its own): still show it.
+  postExternalReply(a, text, { fromId: 'user', hop: 0 });
+  return { ok: true, note: 'no run was waiting; posted anyway' };
+}
+
 function stopAgent(id) {
   const r = runtime[id];
   r.queue.length = 0;
+  if (r.external) { r.stopped = true; r.external.end({ stopped: true }); return broadcastAgent(byId[id]); }
   if (r.proc) {
     r.stopped = true;
     if (process.platform === 'win32') execFile('taskkill', ['/pid', String(r.proc.pid), '/T', '/F'], () => {});
@@ -1629,6 +1788,16 @@ function makeHandler(entrance) {
         return send(res, 404, { error: 'not found' });
       }
 
+      // A bot's answer carries its own token, not a browser login (Cloudflare Access must let this one path through).
+      if (req.method === 'POST' && url.pathname === '/api/inbound') {
+        if (inboundLimiter.blocked()) return send(res, 429, { error: 'too many bad tokens, try later' });
+        let b;
+        try { b = JSON.parse((await readBody(req, 256 * 1024)) || '{}'); } catch { return send(res, 400, { error: 'bad JSON' }); }
+        const out = receiveInbound(external.bearer(req), b || {});
+        if (out.status === 401) inboundLimiter.fail();
+        return send(res, out.status || 200, out);
+      }
+
       let identity = null;
       if (viaCloudflare) {
         const presencePath = req.method === 'POST' && /^\/api\/presence\/(pair|beat)$/.test(url.pathname);
@@ -1777,6 +1946,12 @@ function makeHandler(entrance) {
         presence.setActivity(busyCount() ? `${busyCount()} agent${busyCount() > 1 ? 's' : ''} working` : 'idle');
         return send(res, 200, presence.list());
       }
+      if (req.method === 'GET' && url.pathname === '/api/ai/providers') {
+        return send(res, 200, { providers: aiconnect.list(), connected: agents.filter((a) => a.kind === 'api').map((a) => ({ id: a.id, name: a.name, provider: a.provider, model: a.model })) });
+      }
+      if (req.method === 'GET' && url.pathname === '/api/ai/login') {
+        return send(res, 200, aiconnect.loginState(String(url.searchParams.get('id') || '').toLowerCase()));
+      }
       if (req.method === 'GET' && url.pathname === '/api/integrations') {
         return send(res, 200, await integrations.get(url.searchParams.get('refresh') === '1'));
       }
@@ -1862,6 +2037,14 @@ function makeHandler(entrance) {
           }
           broadcast('control', { on: computerControl });
           return send(res, 200, { ok: true, on: computerControl });
+        }
+        if (url.pathname === '/api/ai/connect') {
+          if (viaCloudflare || !isLocal(req)) return send(res, 403, { error: 'Connect an AI from this PC only.' });
+          try {
+            const r = aiconnect.connect(ROOT, { provider: String(body.provider || ''), key: String(body.key || '').trim(), id: String(body.id || '').trim() || undefined, name: String(body.name || '').trim() || undefined, model: String(body.model || '').trim() || undefined });
+            if (r.oauth) aiconnect.startLogin(ROOT, r.id);
+            return send(res, 200, { ok: true, ...r });
+          } catch (e) { return send(res, 400, { error: e.message }); }
         }
         if (url.pathname === '/api/credentials/save') {
           try { return send(res, 200, { ok: true, ...credentials.save(body) }); } catch (e) { return send(res, 400, { error: e.message }); }
@@ -2143,7 +2326,9 @@ ${fields.description}
           else if (mm[2] === 'reset') resetAgent(a);
           else {
             const choice = body.model || null;
-            if (choice && !MODEL_CHOICES.includes(choice)) return send(res, 400, { error: 'unknown model' });
+            if (a.kind === 'api') {
+              if (choice && !/^[\w./:-]{1,80}$/.test(choice)) return send(res, 400, { error: 'unknown model' });
+            } else if (choice && !MODEL_CHOICES.includes(choice)) return send(res, 400, { error: 'unknown model' });
             if (choice) state.models[a.id] = choice; else delete state.models[a.id];
             saveState();
             broadcastAgent(a);
@@ -2369,6 +2554,7 @@ function listen(server, port, host, what) {
 
 (async () => {
   const local = `http://localhost:${settings.port}`;
+  for (const a of agents) if (a.kind === 'api') apimodel.refreshModels(a, ROOT).then((ok) => { if (ok) broadcastAgent(a); });
   const localServer = http.createServer(makeHandler('local'));
   localServer.on('upgrade', makeUpgradeHandler('local'));
   await listen(localServer, settings.port, settings.allowLan ? '0.0.0.0' : '127.0.0.1', 'local');

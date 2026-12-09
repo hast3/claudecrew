@@ -309,6 +309,9 @@
   .agent .nm { font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 6px; cursor: pointer; min-width: 0; }
   .agent .nm .n { flex: 0 1 auto; min-width: 2.5em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .agent .act { grid-column: 2 / 4; min-width: 0; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .agent .act.prog { padding-bottom: 5px; color: var(--text); background: linear-gradient(var(--accent), var(--accent)) no-repeat left bottom / var(--pct) 3px, linear-gradient(var(--border), var(--border)) no-repeat left bottom / 100% 3px; }
+  .progbar { height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; margin-top: 6px; }
+  .progbar i { display: block; height: 100%; background: var(--accent); }
   .agent:not(.idle) .mdl { display: none !important; }
   .agent .mdl { flex: none; white-space: nowrap; font-size: 10.5px; color: var(--muted); border: 1px solid var(--border); border-radius: 5px; padding: 0 4px; font-weight: 500; }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); opacity: .5; flex: none; }
@@ -1291,7 +1294,7 @@
     el.title = `${a.description}\n${a.cwd}`;
     el.querySelector('.emo').innerHTML = avatar(a.id);
     el.querySelector('.n').textContent = a.name;
-    const mdl = a.model ? a.model[0].toUpperCase() + a.model.slice(1) : prettyModel(a.lastModel);
+    const mdl = a.model ? a.model[0].toUpperCase() + a.model.slice(1) : a.apiModels ? a.defaultModel : prettyModel(a.lastModel);
     el.querySelector('.mdl').textContent = mdl;
     el.querySelector('.mdl').style.display = mdl ? '' : 'none';
     el.querySelector('[data-act=stop]').style.display = a.status === 'idle' ? 'none' : '';
@@ -1302,11 +1305,15 @@
       : a.status === 'paused' ? `Paused (${a.queued} queued)`
       : a.status === 'working' ? a.activity || 'Working…'
       : a.status === 'held' ? `Held by usage guard (${a.queued})`
-      : a.status === 'queued' ? `Waiting (${a.queued} queued)`
+      : a.status === 'queued' ? `Waiting (${a.queued} queued)` + (a.waitReason ? ' · ' + a.waitReason : '')
       : '@' + a.id;
     const pl = procs[a.id] || [];
     const ptxt = pl.length ? ' · uses ' + fmtMem(pl.reduce((n, p) => n + p.mb, 0)) : '';
-    el.querySelector('.act').textContent = (a.resetPending ? `${act} · fresh start next` : act) + ptxt;
+    const actEl = el.querySelector('.act');
+    const pg = a.progress && a.status !== 'idle' ? a.progress : null;
+    actEl.textContent = pg ? `${pg.pct}%${pg.step ? ' · ' + pg.step : ''}` : (a.resetPending ? `${act} · fresh start next` : act) + ptxt;
+    actEl.classList.toggle('prog', !!pg);
+    if (pg) actEl.style.setProperty('--pct', pg.pct + '%'); else actEl.style.removeProperty('--pct');
     el.title = `${a.name}: ${act}` + (pl.length ? '\nRunning on this PC:\n' + pl.map((p) => `  ${p.name} (${fmtMem(p.mb)})`).join('\n') : '');
     paintGroups();
     if ($('#agentDlg').open && $('#agentDlg').dataset.id === a.id && agTab !== 'profile') renderAgentDialog(a.id);
@@ -1324,11 +1331,12 @@
     const choice = (v, label) => `<option value="${v}" ${(a.model || '') === v ? 'selected' : ''}>${label}</option>`;
     const sStatus1 = `
       ${(procs[id] || []).length ? `<div class="section"><h5>Running on this PC</h5>${procs[id].map((p) => `<div class="small">${esc(p.name)} · ${fmtMem(p.mb)} · pid ${p.pid}</div>`).join('')}</div>` : ''}
+      ${a.progress && a.status !== 'idle' ? `<div class="section"><h5>Progress</h5><div class="small">${a.progress.pct}%${a.progress.step ? ' · ' + esc(a.progress.step) : ''}</div><div class="progbar"><i style="width:${a.progress.pct}%"></i></div></div>` : ''}
       ${a.needsYou ? `<div class="card alert"><h4>Needs you</h4>${esc(a.needsYou.text)}<div class="row" style="margin-top:6px"><button class="btn" id="agJump">Show message</button></div></div>` : ''}
       <div class="section"><h5>Model</h5>
-        <div class="row"><select id="agModel">${choice('', `Default${a.defaultModel ? ' (' + esc(a.defaultModel) + ')' : ''}`)}${modelChoices.map((m) => choice(m, m[0].toUpperCase() + m.slice(1))).join('')}</select>
+        <div class="row"><select id="agModel">${choice('', `Default${a.defaultModel ? ' (' + esc(a.defaultModel) + ')' : ''}`)}${(a.apiModels ? [...new Set([...a.apiModels, ...(a.model ? [a.model] : [])])].filter((m) => m !== a.defaultModel) : modelChoices).map((m) => choice(m, a.apiModels ? m : m[0].toUpperCase() + m.slice(1))).join('')}</select>
         <span class="small grow">${a.lastModel ? 'Last run: ' + esc(prettyModel(a.lastModel)) : ''}</span></div>
-        <div class="small" style="margin-top:4px">Sonnet and Haiku use less of your plan for quick chores. Applies from the next message.</div></div>`;
+        <div class="small" style="margin-top:4px">${a.apiModels ? 'Applies from the next message.' : 'Sonnet and Haiku use less of your plan for quick chores. Applies from the next message.'}</div></div>`;
     const sLook = `
       <div class="section"><h5>Crew bar</h5>
         <div class="row"><button class="btn" id="agPin">${ic('pin')} ${crewPins.includes(id) ? 'Unpin' : 'Pin to front'}</button><button class="btn" id="agL">${ic('chevL')} Move left</button><button class="btn" id="agR">Move right ${ic('chevR')}</button></div>
@@ -1426,7 +1434,7 @@
         ${c.repo ? '' : '<div class="small">Not a git folder, so no diff or undo.</div>'}</div>`;
     }
     if (m.stats && m.from !== 'user') {
-      html += `<div class="stats">${[prettyModel(m.model), m.stats.ms ? fmtDur(m.stats.ms) : ''].filter(Boolean).join(' · ')}</div>`;
+      html += `<div class="stats">${[prettyModel(m.model), m.stats.ms ? fmtDur(m.stats.ms) : '', m.stats.tokens ? `${m.stats.tokens >= 1000 ? (m.stats.tokens / 1000).toFixed(m.stats.tokens >= 10000 ? 0 : 1) + 'k' : m.stats.tokens} tokens` : ''].filter(Boolean).join(' · ')}</div>`;
     }
     box.innerHTML = html;
     box.style.display = html ? '' : 'none';
@@ -1799,6 +1807,52 @@
     $('#intRefresh').onclick = () => renderIntegrations(true);
     $('#intAdd').onclick = renderIntegrationPicker;
   }
+  let aiPoll = null;
+  async function renderAiConnect() {
+    clearInterval(aiPoll);
+    const r = await fetch('/api/ai/providers');
+    if (!r.ok) { $('#intBody').textContent = 'Could not load.'; return; }
+    const d = await r.json();
+    const have = d.connected.map((c) => `<div class="small"><b>@${esc(c.id)}</b> · ${esc(c.provider)} · ${esc(c.model)}</div>`).join('');
+    $('#intBody').innerHTML = `<div class="row"><b class="grow">Connect an AI model</b><button class="btn" id="aiBack">Back</button></div>
+      <div class="small">It joins the chat as an agent that can answer and draft text (no file or shell access).</div>
+      ${have ? `<div class="job">${have}</div>` : ''}
+      <div class="job"><label class="small">Which AI</label><select id="aiProv" style="width:100%">${d.providers.map((p) => `<option value="${esc(p.key)}">${esc(p.name)}</option>`).join('')}</select>
+      <div id="aiKeyBox"><label class="small">API key <span id="aiKeyLink"></span></label><input id="aiKey" type="password" autocomplete="off" style="width:100%"></div>
+      <label class="small">Name in chat</label><input id="aiName" style="width:100%">
+      <label class="small">Id (what you type after @)</label><input id="aiId" style="width:100%" autocapitalize="none">
+      <label class="small">Model</label><input id="aiModel" style="width:100%">
+      <div class="row" style="margin-top:8px"><button class="btn primary" id="aiGo">Connect</button><span class="small grow" id="aiMsg"></span></div></div>
+      <div id="aiResult"></div>`;
+    $('#aiBack').onclick = () => { clearInterval(aiPoll); renderIntegrations(false); };
+    const sel = () => d.providers.find((x) => x.key === $('#aiProv').value);
+    const fill = () => {
+      const p = sel();
+      $('#aiKeyBox').style.display = p.noKey ? 'none' : '';
+      $('#aiKeyLink').innerHTML = p.keyUrl ? `· <a href="${esc(p.keyUrl)}" target="_blank" rel="noopener">get one</a>` : '';
+      $('#aiName').value = p.name.split(/[ (]/)[0]; $('#aiId').value = p.key; $('#aiModel').value = p.model;
+      $('#aiMsg').textContent = p.oauth ? 'Signs in with your SuperGrok subscription (no key).' : '';
+    };
+    if (d.providers.some((x) => x.key === 'grok')) $('#aiProv').value = 'grok';
+    $('#aiProv').onchange = fill; fill();
+    const bindRestart = () => { $('#aiRestart').onclick = async () => { $('#aiRestart').disabled = true; await fetch('/api/restart', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Crew': '1' }, body: '{}' }); $('#aiRestart').textContent = 'Restarting… reload in a moment'; }; };
+    $('#aiGo').onclick = async () => {
+      $('#aiMsg').textContent = 'Connecting…';
+      const res = await fetch('/api/ai/connect', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Crew': '1' }, body: JSON.stringify({ provider: $('#aiProv').value, key: $('#aiKey').value, id: $('#aiId').value, name: $('#aiName').value, model: $('#aiModel').value }) });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) { $('#aiMsg').textContent = j.error || 'Failed.'; return; }
+      $('#aiKey').value = ''; $('#aiMsg').textContent = '';
+      const restart = '<div class="row" style="margin-top:8px"><button class="btn primary" id="aiRestart">Restart Crew to finish</button></div>';
+      if (!j.oauth) { $('#aiResult').innerHTML = `<div class="job"><b>@${esc(j.id)} is connected.</b>${restart}</div>`; bindRestart(); return; }
+      const draw = (st) => {
+        if (st.state === 'done') { clearInterval(aiPoll); $('#aiResult').innerHTML = `<div class="job"><b>Signed in. @${esc(j.id)} is connected.</b>${restart}</div>`; bindRestart(); }
+        else if (st.state === 'error') { clearInterval(aiPoll); $('#aiResult').innerHTML = `<div class="job" style="color:#e05050">${esc(st.error)}</div>`; }
+        else $('#aiResult').innerHTML = st.url ? `<div class="job"><b>Approve the sign-in</b><div class="small">Open this link, check the code matches, and approve:</div><div style="margin:6px 0"><a class="btn primary" href="${esc(st.url)}" target="_blank" rel="noopener">Open xAI sign-in</a></div><div class="small">Code: <b>${esc(st.code)}</b></div><div class="small">Waiting for you to approve…</div></div>` : '<div class="small">Asking xAI for a sign-in link…</div>';
+      };
+      const tick = async () => { const x = await fetch('/api/ai/login?id=' + encodeURIComponent(j.id)); if (x.ok) draw(await x.json()); };
+      await tick(); aiPoll = setInterval(tick, 2000);
+    };
+  }
   const INT_CATALOG = [
     ['palette', 'Leonardo AI', 'image generation (consistent icon and art styles)', 'an API key from your Leonardo account, which agent should use it, and a style prompt'],
     ['home', 'Home Assistant', 'smart-home control', 'your HA address, a long-lived access token and which agent gets it'],
@@ -1810,8 +1864,10 @@
   function renderIntegrationPicker() {
     $('#intBody').innerHTML = `<div class="row"><b class="grow">What do you want to add?</b><button class="btn" id="intBack">Back</button></div>
       <div class="small">Pick one and I will walk you through exactly what is needed, one step at a time. Secrets are never shown back in chat.</div>`
+      + `<div class="job" id="intAi" style="cursor:pointer"><div class="row"><b>${ic('sparkle')} Connect an AI model</b><span class="small grow">ChatGPT, Gemini, Grok (SuperGrok sign-in), Mistral, Ollama… as a chat agent</span></div></div>`
       + INT_CATALOG.map((c, i) => `<div class="job" data-i="${i}" style="cursor:pointer"><div class="row"><b>${ic(c[0])} ${esc(c[1])}</b><span class="small grow">${esc(c[2])}</span></div></div>`).join('');
     $('#intBack').onclick = () => renderIntegrations(false);
+    $('#intAi').onclick = renderAiConnect;
     $('#intBody').querySelectorAll('[data-i]').forEach((el) => {
       el.onclick = async () => {
         const c = INT_CATALOG[+el.dataset.i];

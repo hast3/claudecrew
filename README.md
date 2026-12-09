@@ -53,6 +53,7 @@ Tap an agent's card to add its `@handle` to your message. ■ stops an agent, an
 - **Model per agent** (⋯ on a card): Default, Opus, Sonnet or Haiku. Default is Sonnet. The assistant raises a single job to Opus when the work is hard, or drops a lookup to Haiku. Pinning a model on the card overrides that.
 - **Machines** (🖥): see which computers run Crew and whether they're online. Setup, including remote use through Cloudflare, is in [docs/MACHINES.md](docs/MACHINES.md).
 - **Voice** (🎤): dictate in browsers that support it.
+- **Flightdeck** (optional): the [Flightdeck](https://github.com/scasella/claude-flightdeck) Claude Code mod (MIT, by Stephen Casella) is bundled in `plugins/flightdeck`. Set `"flightdeck": true` under `settings` in `crew.config.json` and Crew loads it into every agent run. It only watches; it makes no network calls. Its live pane shows in a Claude Code terminal or the desktop app; to see it for yourself, run `claude --plugin-dir plugins/flightdeck` in a terminal and type `/flightdeck`. Crew's own agent runs are headless, so no pane is drawn there.
 
 ## crew.config.json
 

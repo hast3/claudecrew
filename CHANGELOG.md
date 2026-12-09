@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.50.0
+- Bundled Flightdeck, the live agent dashboard mod for Claude Code (opt-in: settings.flightdeck)
+- Publish check scrubs private names from a local list
 ## 0.42.1
 - Stop button on every agent message and on the live working bubble
 - Stop button shows while an agent is busy

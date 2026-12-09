@@ -8,4 +8,5 @@ if (!id || !item || !state) {
   console.error('usage: node status.js <id> "<item>" "<state>" ["<waiting-on>"]');
   process.exit(1);
 }
+require('../lib/progress').clear(path.join(__dirname, '..', 'data'), String(id).replace(/^@/, ''));
 console.log(append(path.join(__dirname, '..', 'STATUS.md'), id, item, state, waiting || 'none'));

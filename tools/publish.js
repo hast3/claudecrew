@@ -25,7 +25,7 @@ const OUT = path.join(ROOT, 'scratch', 'publish');
 const REMOTE = 'origin';
 const BRANCH = 'main';
 const AUTHOR = { name: 'Hast3', email: 'hast3@users.noreply.github.com' };
-const EXCLUDE = new Set(['crew.config.json', 'crew-rules.md', 'TOOLS.md', 'LEDGER.md', 'docs/AUTOMATIONS.md']);
+const EXCLUDE = new Set(['crew.config.json', 'crew-rules.md', 'TOOLS.md', 'LEDGER.md', 'docs/AUTOMATIONS.md', 'docs/GROK-FILE-ACCESS.md']);
 const TEXT_EXT = new Set(['.js', '.json', '.md', '.html', '.css', '.ps1', '.cmd', '.bat', '.txt', '.webmanifest', '.svg', '.gitignore', '.yml', '.yaml']);
 const EXAMPLE_AGENTS = [
   { id: 'assistant', name: 'Assistant', emoji: '🧭', avatar: 'compass', cwd: 'workspace/assistant',
@@ -42,7 +42,7 @@ const EXAMPLE_AGENTS = [
 const EXAMPLE_IDS = new Set(EXAMPLE_AGENTS.map((a) => a.id));
 // Words allowed to appear even though a real agent has the same id or name. Keep this empty unless a generic
 // word truly cannot be avoided, and say why next to each one.
-const ALLOWED_WORDS = new Set([]);
+const ALLOWED_WORDS = new Set(['grok']); // Grok is xAI's public product name (the connect-a-Grok-bot feature), not an identity
 
 const args = process.argv.slice(2);
 const dry = args.includes('--dry') || !args.includes('--go');
@@ -65,6 +65,7 @@ const gitEmail = (() => { try { return git(['config', 'user.email']); } catch { 
 
 // Replacements applied to every text file in the export (order matters).
 const replacements = [];
+const forbidden_later = [];
 if (owner) {
   replacements.push([new RegExp(`\\b${esc(owner)}'s\\b`, 'g'), "the owner's"]);
   replacements.push([new RegExp(`\\b${esc(owner)}\\b`, 'g'), 'the owner']);
@@ -75,10 +76,15 @@ for (const u of new Set([winUser, owner].filter(Boolean))) {
   replacements.push([new RegExp(`C:/Users/${esc(u)}\\b`, 'g'), 'C:/Users/<you>']);
 }
 
+// Private words from the local config (never published): { "local": { "scrub": { "private text": "generic text" } } }.
+// Each is replaced in the export, and any left over aborts the publish.
+for (const [from, to] of Object.entries(config.local?.scrub || {})) { replacements.push([new RegExp(esc(from), 'gi'), String(to)]); forbidden_later.push(from); }
+
 // Anything matching these after scrubbing aborts the publish. Values come from the local config
 // and git identity, so the script itself holds no personal strings.
 const forbidden = [];
-const words = []; // whole-word terms (agent ids, names, folders, machine names); also checked against file names
+const words = [];
+for (const f of forbidden_later) forbidden.push(['private word', new RegExp(esc(f), 'i')]); // whole-word terms (agent ids, names, folders, machine names); also checked against file names
 const addForbidden = (label, v) => { if (v && String(v).trim() && !/example\.com|cloudflareaccess\.com$|^your-/.test(String(v))) forbidden.push([label, new RegExp(esc(String(v)), 'i')]); };
 addForbidden('owner name', owner);
 addForbidden('windows user folder', `Users\\${winUser}`);
