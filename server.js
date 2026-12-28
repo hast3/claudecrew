@@ -244,9 +244,28 @@ const integrations = createIntegrations({
 });
 const presenceClientFile = path.join(DATA_DIR, 'presence-client.json');
 let presenceTimer = null;
+// Worker mode: run a job the hub sent. Only inside folders listed in settings.workerDirs; settings.workerOff switches it off.
+function runRemoteJob(job) {
+  return new Promise((resolve) => {
+    const within = (root, p) => { const r = path.relative(path.resolve(root).toLowerCase(), path.resolve(p).toLowerCase()); return !r.startsWith('..') && !path.isAbsolute(r); };
+    if (rawCfg.workerOff) return resolve({ ok: false, text: 'This machine has remote jobs switched off.' });
+    const dirs = Array.isArray(rawCfg.workerDirs) ? rawCfg.workerDirs : [];
+    if (!dirs.some((d) => within(d, job.dir)) || !fs.existsSync(job.dir)) return resolve({ ok: false, text: `Folder not allowed here: ${job.dir}. Add it to workerDirs in settings on this machine.` });
+    const pf = path.join(PROMPT_DIR, `remote-${crypto.randomUUID()}.md`);
+    fs.writeFileSync(pf, job.prompt || '');
+    const proc = launchClaude(['-p', job.task, '--output-format', 'text', '--append-system-prompt-file', pf, '--permission-mode', settings.permissionMode], { cwd: job.dir, env: childEnv(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    proc.stdout.on('data', (d) => { out += d; });
+    proc.stderr.on('data', (d) => { err += d; });
+    const kill = setTimeout(() => proc.kill(), 30 * 60e3);
+    proc.on('close', (code) => { clearTimeout(kill); try { fs.rmSync(pf, { force: true }); } catch {} resolve({ ok: code === 0, text: (out.trim() || err.trim() || `Exited with code ${code}`) }); });
+    proc.on('error', (e) => { clearTimeout(kill); resolve({ ok: false, text: e.message }); });
+  });
+}
 function startPresenceClient(hub) {
   clearInterval(presenceTimer);
   presenceTimer = startClient({
+    runJob: runRemoteJob,
     hubUrl: hub.url, pairCode: hub.pairCode, cfClientId: hub.cfClientId, cfClientSecret: hub.cfClientSecret, file: presenceClientFile,
     name: rawCfg.machineName || os.hostname(), version: VERSION,
     activity: () => (busyCount() ? `${busyCount()} agent${busyCount() > 1 ? 's' : ''} working` : 'idle'), log: console.log,
@@ -393,7 +412,23 @@ function childEnv() {
   return env;
 }
 
+// Shared "what's new" digest (new Claude features, tools, update notes). Kept current by a weekly
+// scheduled job; every agent sees it in its prompt, so nothing depends on an agent searching.
+const WHATS_NEW_FILE = path.join(ROOT, 'docs', 'whats-new.md');
+function readWhatsNew() {
+  try { return fs.readFileSync(WHATS_NEW_FILE, 'utf8').trim().slice(0, 3000); } catch { return ''; }
+}
+
+// "Ponytail" lazy-senior-dev rules (MIT, DietrichGebert/ponytail), added to every agent prompt.
+// Delete docs/ponytail.md to turn it off.
+const PONYTAIL_FILE = path.join(ROOT, 'docs', 'ponytail.md');
+function readPonytail() {
+  try { return fs.readFileSync(PONYTAIL_FILE, 'utf8').trim(); } catch { return ''; }
+}
+
 function writePromptFile(a) {
+  const whatsNew = readWhatsNew();
+  const ponytail = readPonytail();
   const team = agents.filter((t) => t.id !== a.id)
     .map((t) => `- @${t.id} (${t.name}): ${t.description || 'no description'} Folder: ${t.cwd}`)
     .join('\n');
@@ -427,7 +462,14 @@ ${a.browser ? `
 
 ## Teammates
 ${team || '(none)'}
-
+${whatsNew ? `
+## What's new (Claude and tool updates; full file: ${WHATS_NEW_FILE})
+Use anything here that helps your job. If a tool or feature listed here is missing for you, say so in your reply instead of guessing.
+${whatsNew}
+` : ''}${ponytail ? `
+## Writing code: least code that works
+${ponytail}
+` : ''}
 ## How the chat works
 - Each incoming message starts with [From ${settings.userName}] or [From @id (Name), a teammate].
 - Your final reply is posted to the shared chat, which ${settings.userName} often reads on a phone. Lead with the outcome, keep it short, and skip long code dumps unless asked.
@@ -469,6 +511,9 @@ A few sentences: the outcome, where to look, and the smallest change. Tell them 
 }
 const promptFiles = Object.fromEntries(agents.map((a) => [a.id, writePromptFile(a)]));
 function rewritePrompts() { for (const a of agents) promptFiles[a.id] = writePromptFile(a); }
+// Pick up edits to the what's-new digest without a restart (next run of each agent sees it).
+fs.watchFile(WHATS_NEW_FILE, { interval: 30000, persistent: false }, () => rewritePrompts());
+fs.watchFile(PONYTAIL_FILE, { interval: 30000, persistent: false }, () => rewritePrompts());
 
 function trunc(s, n) {
   s = String(s ?? '').replace(/\s+/g, ' ').trim();
@@ -564,6 +609,8 @@ function agentInfo(a) {
     status: r.status, activity: r.activity, queued: r.queue.length, waitReason: r.status === 'queued' ? waitReason(a) : '',
     hasSession: !!state.sessions[a.id], resetPending: r.resetPending,
     needsYou: r.needsYou,
+    runStartedAt: r.busy ? r.runStartedAt || null : null,
+    runItem: r.busy ? r.runItem || '' : '',
     model: state.models[a.id] || null,
     defaultModel: a.model || settings.model || null,
     apiModels: a.kind === 'api' ? apimodel.modelsFor(a) : null,
@@ -1777,7 +1824,17 @@ function makeHandler(entrance) {
       // Machines pair and send heartbeats with their own secret, not the browser login.
       if (req.method === 'POST' && url.pathname.startsWith('/api/presence/')) {
         if (req.headers['x-crew'] !== '1') return send(res, 403, { error: 'missing header' });
-        const b = JSON.parse((await readBody(req, 8192)) || '{}');
+        const b = JSON.parse((await readBody(req, 64 * 1024)) || '{}');
+        if (url.pathname === '/api/presence/poll') {
+          try { return send(res, 200, presence.claim(b)); } catch (e) { return send(res, 401, { error: e.message }); }
+        }
+        if (url.pathname === '/api/presence/result') {
+          let j;
+          try { j = presence.finish(b); } catch (e) { return send(res, 401, { error: e.message }); }
+          const label = `On ${j.machine}${j.state === 'failed' ? ' (failed)' : ''}:\n\n${j.result || '(no output)'}`;
+          post({ from: j.agent, text: label });
+          return send(res, 200, { ok: true });
+        }
         if (url.pathname === '/api/presence/pair') {
           try { return send(res, 200, presence.pair(b)); } catch (e) { return send(res, 403, { error: e.message }); }
         }
@@ -1800,7 +1857,7 @@ function makeHandler(entrance) {
 
       let identity = null;
       if (viaCloudflare) {
-        const presencePath = req.method === 'POST' && /^\/api\/presence\/(pair|beat)$/.test(url.pathname);
+        const presencePath = req.method === 'POST' && /^\/api\/presence\/(pair|beat|poll|result)$/.test(url.pathname);
         identity = await verifyAccess(req, presencePath).catch((err) => { console.error(err.message); return null; });
         if (!identity) {
           return wantsJson
@@ -1903,6 +1960,29 @@ function makeHandler(entrance) {
         const lines = previews.logs(String(url.searchParams.get('id') || ''), Number(url.searchParams.get('n')) || 100);
         return lines ? send(res, 200, { lines }) : send(res, 404, { error: 'no such preview' });
       }
+      // Search the whole stored chat log (not only the loaded 400). ?q=word, or ?around=<id> for the neighbours of one message.
+      if (req.method === 'GET' && url.pathname === '/api/search') {
+        const q = String(url.searchParams.get('q') || '').trim().toLowerCase().slice(0, 200);
+        const around = String(url.searchParams.get('around') || '');
+        if (!q && !around) return send(res, 400, { error: 'nothing to search for' });
+        const lines = fs.readFileSync(LOG_PATH, 'utf8').split('\n').filter(Boolean);
+        const parse = (l) => { try { return JSON.parse(l); } catch { return null; } };
+        const slim = (m) => ({ id: m.id, ts: m.ts, from: m.from, to: m.to || [], kind: m.kind, text: String(m.text || '').slice(0, 1500) });
+        if (around) {
+          const at = lines.findIndex((l) => l.includes(JSON.stringify(around)));
+          if (at < 0) return send(res, 404, { error: 'message not found' });
+          return send(res, 200, { around: lines.slice(Math.max(0, at - 4), at + 5).map(parse).filter((m) => m && m.text).map(slim) });
+        }
+        const hits = []; let total = 0;
+        for (let i = lines.length - 1; i >= 0; i--) {
+          if (!lines[i].toLowerCase().includes(q)) continue;
+          const m = parse(lines[i]);
+          if (!m || m.kind === 'activity' || !String(m.text || '').toLowerCase().includes(q)) continue;
+          total++;
+          if (hits.length < 60) hits.push(slim(m));
+        }
+        return send(res, 200, { hits, total });
+      }
       if (req.method === 'GET' && url.pathname === '/api/state') {
         const live = new Set(history.map((m) => m.id));
         return send(res, 200, {
@@ -1942,6 +2022,7 @@ function makeHandler(entrance) {
         return send(res, 200, await cfStatus());
       }
       if (req.method === 'GET' && url.pathname === '/api/machines/link')return send(res, 200, { url: rawCfg.presenceHub?.url || '' });
+      if (req.method === 'GET' && url.pathname === '/api/machines/jobs') return send(res, 200, presence.jobs());
       if (req.method === 'GET' && url.pathname === '/api/machines') {
         presence.setActivity(busyCount() ? `${busyCount()} agent${busyCount() > 1 ? 's' : ''} working` : 'idle');
         return send(res, 200, presence.list());
@@ -2048,6 +2129,10 @@ function makeHandler(entrance) {
         }
         if (url.pathname === '/api/credentials/save') {
           try { return send(res, 200, { ok: true, ...credentials.save(body) }); } catch (e) { return send(res, 400, { error: e.message }); }
+        }
+        if (url.pathname === '/api/credentials/reveal') {
+          // Same gate as every POST (x-crew header, origin check). Never log the response.
+          try { return send(res, 200, { fields: credentials.reveal(String(body.name || '')) }); } catch (e) { return send(res, 400, { error: 'Could not read that entry.' }); }
         }
         if (url.pathname === '/api/credentials/delete') {
           try { credentials.remove(String(body.name || '')); return send(res, 200, { ok: true }); } catch (e) { return send(res, 400, { error: e.message }); }
@@ -2517,6 +2602,14 @@ Treat this as the owner's answer to that message. If it was a question or plan a
           try { fs.unlinkSync(presenceClientFile); } catch { /* not paired */ }
           savePresenceHub(null);
           return send(res, 200, { ok: true });
+        }
+        if (url.pathname === '/api/machines/job') {
+          const a = agents.find((x) => x.id === body.agent);
+          if (!a) return send(res, 400, { error: 'Pick an agent.' });
+          try {
+            const j = presence.queueJob({ machineId: String(body.machineId || ''), agent: a.id, dir: body.dir, task: body.task, prompt: fs.readFileSync(promptFiles[a.id], 'utf8') });
+            return send(res, 200, { ok: true, id: j.id });
+          } catch (e) { return send(res, 400, { error: e.message }); }
         }
         if (url.pathname === '/api/machines/remove') { presence.remove(String(body.id || '')); return send(res, 200, { ok: true }); }
         if (url.pathname === '/api/push/subscribe') {

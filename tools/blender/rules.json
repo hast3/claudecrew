@@ -1,0 +1,9 @@
+{
+  "game_size": 128,
+  "sheet_size": 256,
+  "tris_max": 30000,
+  "min_cover": 0.04,
+  "max_cover": 0.9,
+  "facings": ["sw", "se", "ne", "nw"],
+  "palette": "art/palette.json"
+}

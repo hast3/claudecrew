@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.68.1
+- Publish scrub: keep private docs and names out of the public copy
+- Send tasks to paired machines: worker jobs, folder allowlist, results in chat
+- Blender audit() self-check and build rules
+- Blender parts kit, polish step and softer render rig
+- Ghidra live link installed (mcp__ghidra), note in TOOLS
+- Blender tools: fixed 4-facing review sheet, live Blender link, taste file
+- Remove Fab agent (the owner: not good enough)
+- Fab avatar (3D printer head over a printed cube)
+- Preview panel: Delete button to remove old previews
+- Preview panel: scroll the app frame into view so the game is reachable
+- Remove voice: dictation, voice mode and voice picker
+- Voice mode: voice picker with default and per-agent voices, Test voice button
+- Pinned agents: tilt the pin and move it to the lower corner
+- Crew rule 11: new servers also get Tether Knowledge and Credentials entries
+- Xmas Mode: remove heading snow piles, keep light snowfall
+- Xmas Mode: snow piles on headings and light snowfall, checkbox in Themes panel
+- Voice mode: neural voice pick, sentence-chunked reading, tap to interrupt
+- Voice mode: hands-free talk, auto-send on pause, replies read aloud
+- Voice dictation: mic button in the composer
+- Search box centered on the whole window, not the chat pane
+- Search box centered in the top bar
+- Search box in the top bar searches the whole stored chat history; /search now uses it
+- Credentials: Show and Copy per entry, location-only entries, Homebot key location
+- Write guard: mapped N: drive and its UNC path count as the same folder; rule 11 VM admin note
+- New agent profile pictures, shown in the page
+- Rule 1 lifted: agents may play D2 when Computer control is ON (the owner)
+- Slash commands (/stop /new /plan /to /search /status /help), plan mode, phone keyboard fits visible area
+- Phone: no grey tap flash or stuck hover after opening a menu
+- Agents get Ponytail least-code rules in their prompt (docs/ponytail.md, MIT; delete file to turn off)
+- Depth: raised top bar, crew list, cards, bubbles and dialogs; sunken chat area and message box
+- Serif headings, new messages ease in, dialogs rise, buttons press
+- Flightdeck gets a Last 7 days section: tokens per day and per agent
+- Agents see a shared what's-new digest (docs/whats-new.md) in their prompt
+- Arrange panels: drag the top bar and crew list to any edge, saved as a preference
+- One round icon per sidebar group replaces per-agent pictures; icon picker and /avatars lookup removed
+- Marshal avatar named by agent id (assistant.png) so the app finds it
+- New agent avatar pictures for all 12 agents
+- Flightdeck board restyled like the GitHub dashboard: monospace terminal panels, segmented plan bars, swimlane agent rows
+- Flightdeck board in the Crew page: live per-agent status, step, run time, queue, tokens and plan bars
 ## 0.50.0
 - Bundled Flightdeck, the live agent dashboard mod for Claude Code (opt-in: settings.flightdeck)
 - Publish check scrubs private names from a local list

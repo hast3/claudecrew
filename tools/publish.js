@@ -25,7 +25,7 @@ const OUT = path.join(ROOT, 'scratch', 'publish');
 const REMOTE = 'origin';
 const BRANCH = 'main';
 const AUTHOR = { name: 'Hast3', email: 'hast3@users.noreply.github.com' };
-const EXCLUDE = new Set(['crew.config.json', 'crew-rules.md', 'TOOLS.md', 'LEDGER.md', 'docs/AUTOMATIONS.md', 'docs/GROK-FILE-ACCESS.md']);
+const EXCLUDE = new Set(['crew.config.json', 'crew-rules.md', 'TOOLS.md', 'LEDGER.md', 'docs/AUTOMATIONS.md', 'docs/GROK-FILE-ACCESS.md', 'docs/agent-themes.md', 'docs/blender-taste.md', 'docs/mount-completion-plan.md', 'docs/whats-new.md']);
 const TEXT_EXT = new Set(['.js', '.json', '.md', '.html', '.css', '.ps1', '.cmd', '.bat', '.txt', '.webmanifest', '.svg', '.gitignore', '.yml', '.yaml']);
 const EXAMPLE_AGENTS = [
   { id: 'assistant', name: 'Assistant', emoji: '🧭', avatar: 'compass', cwd: 'workspace/assistant',
@@ -42,7 +42,7 @@ const EXAMPLE_AGENTS = [
 const EXAMPLE_IDS = new Set(EXAMPLE_AGENTS.map((a) => a.id));
 // Words allowed to appear even though a real agent has the same id or name. Keep this empty unless a generic
 // word truly cannot be avoided, and say why next to each one.
-const ALLOWED_WORDS = new Set(['grok']); // Grok is xAI's public product name (the connect-a-Grok-bot feature), not an identity
+const ALLOWED_WORDS = new Set(['grok', 'dash']); // dash: dash.cloudflare.com in the setup guide // Grok is xAI's public product name (the connect-a-Grok-bot feature), not an identity
 
 const args = process.argv.slice(2);
 const dry = args.includes('--dry') || !args.includes('--go');
