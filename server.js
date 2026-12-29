@@ -21,7 +21,7 @@ const credentials = require('./lib/credentials');
 const localCfg = require('./lib/local-config');
 const { createScheduler } = require('./lib/scheduler');
 const { createPush } = require('./lib/webpush');
-const { createUpdater } = require('./lib/update');
+const { createUpdater, newer } = require('./lib/update');
 const { createIntegrations } = require('./lib/integrations');
 const { createPresence, startClient, pairOnce } = require('./lib/presence');
 const { createAutomations } = require('./lib/automations');
@@ -34,6 +34,7 @@ const aiconnect = require('./lib/aiconnect');
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'data');
+try { if (require('./lib/update').rollbackIfStuck(ROOT, DATA_DIR)) process.exit(0); } catch (e) { console.log('Update guard: ' + e.message); } // run-crew.cmd restarts us
 const PROMPT_DIR = path.join(DATA_DIR, 'prompts');
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const CONFIG_PATH = path.join(ROOT, 'crew.config.json');
@@ -152,6 +153,32 @@ async function cfCheck(c) {
   return out;
 }
 
+// Plugins the official marketplace already put on this PC (Claude Code downloads them); Crew loads the ticked ones with --plugin-dir.
+const PLUGIN_RE = /^[a-z0-9][a-z0-9-]*$/;
+const MARKET_DIR = path.join(os.homedir(), '.claude', 'plugins', 'marketplaces', 'claude-plugins-official');
+function pluginDir(name) {
+  if (!PLUGIN_RE.test(name)) return null;
+  for (const sub of ['plugins', 'external_plugins']) {
+    const d = path.join(MARKET_DIR, sub, name);
+    if (fs.existsSync(path.join(d, '.claude-plugin', 'plugin.json'))) return d;
+  }
+  return null;
+}
+function listPlugins(on) {
+  const out = [];
+  for (const sub of ['plugins', 'external_plugins']) {
+    let names = []; try { names = fs.readdirSync(path.join(MARKET_DIR, sub)); } catch { /* marketplace not downloaded */ }
+    for (const n of names) {
+      const d = pluginDir(n); if (!d || !d.includes(sub)) continue;
+      try {
+        const j = JSON.parse(fs.readFileSync(path.join(d, '.claude-plugin', 'plugin.json'), 'utf8'));
+        out.push({ id: n, name: j.name || n, description: String(j.description || '').slice(0, 220), author: j.author?.name || '', version: j.version || '', needsLogin: sub === 'external_plugins', on: on.includes(n) });
+      } catch { /* bad manifest: skip */ }
+    }
+  }
+  return out.sort((a, b) => a.id.localeCompare(b.id));
+}
+
 function loadConfig() {
   const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
   const s = raw.settings || {};
@@ -168,6 +195,7 @@ function loadConfig() {
     claudePath: s.claudePath || null,
     budget: s.budget || {},
     flightdeck: !!s.flightdeck, // load the bundled Flightdeck plugin (plugins/flightdeck) into every agent run
+    plugins: Array.isArray(s.plugins) ? s.plugins.filter((n) => PLUGIN_RE.test(n)) : [], // official-marketplace plugins to load into every agent run
     cloudflare: loadCloudflare(raw.cloudflare),
   };
   const agents = (raw.agents || []).map((a) => {
@@ -203,7 +231,7 @@ function readJson(p, fallback) {
 }
 // sessions: agent conversation ids. models: per-agent model picked in the UI.
 // flags: per-message state that changes after posting (approved, undone).
-const state = Object.assign({ sessions: {}, models: {}, flags: {} }, readJson(STATE_PATH, {}));
+const state = Object.assign({ sessions: {}, models: {}, efforts: {}, flags: {} }, readJson(STATE_PATH, {}));
 if (!state.accessKey) state.accessKey = crypto.randomBytes(12).toString('base64url');
 function saveState() { fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2)); }
 
@@ -268,6 +296,15 @@ function startPresenceClient(hub) {
     runJob: runRemoteJob,
     hubUrl: hub.url, pairCode: hub.pairCode, cfClientId: hub.cfClientId, cfClientSecret: hub.cfClientSecret, file: presenceClientFile,
     name: rawCfg.machineName || os.hostname(), version: VERSION,
+    dirs: () => (rawCfg.workerOff ? [] : Array.isArray(rawCfg.workerDirs) ? rawCfg.workerDirs : []),
+    updated: () => updater.lastUpdate(),
+    onBeatOk: () => updater.confirm(),
+    // Hub is newer: fetch its code, but only when switched on and nothing is running (jobs, agents, queued work).
+    autoUpdate: {
+      wanted: (hubVersion) => rawCfg.autoUpdate !== false && newer(hubVersion, VERSION) && !updater.pending() && !updater.status().busy
+        && !agents.some((a) => runtime[a.id].busy || runtime[a.id].queue.length),
+      apply: async (buf) => { const u = await updater.applyZip(buf); post({ kind: 'system', text: `Updating Crew ${u.from} to ${u.to}; restarting.` }); setTimeout(doRestart, 500); },
+    },
     activity: () => (busyCount() ? `${busyCount()} agent${busyCount() > 1 ? 's' : ''} working` : 'idle'), log: console.log,
   });
 }
@@ -574,7 +611,11 @@ function modelFor(a, hint) {
   if (settings.model) return settings.model;
   return 'sonnet';
 }
-function effortFor(model) {
+const EFFORT_CHOICES = ['low', 'medium', 'high', 'xhigh', 'max'];
+// A pin on the card wins, else low for haiku, medium for the rest.
+function effortFor(model, a) {
+  const pin = a && state.efforts[a.id];
+  if (pin && EFFORT_CHOICES.includes(pin)) return pin;
   return model === 'haiku' ? 'low' : 'medium';
 }
 
@@ -612,6 +653,7 @@ function agentInfo(a) {
     runStartedAt: r.busy ? r.runStartedAt || null : null,
     runItem: r.busy ? r.runItem || '' : '',
     model: state.models[a.id] || null,
+    effort: state.efforts[a.id] || null,
     defaultModel: a.model || settings.model || null,
     apiModels: a.kind === 'api' ? apimodel.modelsFor(a) : null,
     lastModel: r.lastModel,
@@ -969,7 +1011,7 @@ function launch(a, item, isRetry, snapP) {
     '--append-system-prompt-file', promptFiles[a.id],
     '--permission-mode', a.permissionMode || settings.permissionMode,
     '--model', model === 'fable' ? 'claude-fable-5-1' : model,
-    '--effort', effortFor(model),
+    '--effort', effortFor(model, a),
   ];
   if (sessionId) args.push('--resume', sessionId);
   // Subagents each open another full context. The coordinator delegates instead.
@@ -983,6 +1025,7 @@ function launch(a, item, isRetry, snapP) {
   if (mcpConf) args.push('--mcp-config', mcpConf.file);
   const flightdeckDir = path.join(ROOT, 'plugins', 'flightdeck');
   if (settings.flightdeck && fs.existsSync(path.join(flightdeckDir, '.claude-plugin', 'plugin.json'))) args.push('--plugin-dir', flightdeckDir);
+  for (const n of settings.plugins) { const d = pluginDir(n); if (d) args.push('--plugin-dir', d); }
   // The guard hook refuses a short list of risky actions (lib/guard.js); approvals pass its rules back in.
   args.push('--settings', GUARD_SETTINGS);
   const guardLog = path.join(GUARD_DIR, `${a.id}.jsonl`);
@@ -1840,7 +1883,16 @@ function makeHandler(entrance) {
         }
         if (url.pathname === '/api/presence/beat') {
           try { presence.beat(b); } catch (e) { return send(res, 401, { error: e.message }); }
-          return send(res, 200, { ok: true });
+          return send(res, 200, { ok: true, hubVersion: fs.existsSync(path.join(ROOT, '.git')) ? VERSION : undefined });
+        }
+        // A worker that is behind downloads the hub's committed code (git archive) as a zip.
+        if (url.pathname === '/api/presence/code') {
+          try { presence.auth(b.id, b.secret); } catch (e) { return send(res, 401, { error: e.message }); }
+          res.writeHead(200, { 'Content-Type': 'application/zip' });
+          const g = spawn('git', ['archive', '--format=zip', 'HEAD'], { cwd: ROOT, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+          g.on('error', () => res.destroy());
+          g.stdout.pipe(res);
+          return;
         }
         return send(res, 404, { error: 'not found' });
       }
@@ -2012,11 +2064,13 @@ function makeHandler(entrance) {
             maxHops: s.maxHops ?? 6, maxConcurrent: s.maxConcurrent || 2,
             permissionMode: s.permissionMode || 'bypassPermissions', model: s.model || '',
             port: s.port || 7777, allowLan: !!s.allowLan, claudePath: s.claudePath || '',
+            workerDirs: Array.isArray(s.workerDirs) ? s.workerDirs.join('\n') : '', autoUpdate: s.autoUpdate !== false,
           },
           agents: agents.map((a) => ({ id: a.id, name: a.name })),
           canEditAdvanced: !viaCloudflare && isLocal(req),
         });
       }
+      if (req.method === 'GET' && url.pathname === '/api/plugins') return send(res, 200, { plugins: listPlugins(settings.plugins) });
       if (req.method === 'GET' && url.pathname === '/api/cloudflare') {
         if (viaCloudflare || !isLocal(req)) return send(res, 403, { error: 'this PC only' });
         return send(res, 200, await cfStatus());
@@ -2253,11 +2307,26 @@ function makeHandler(entrance) {
               if (body.port !== undefined) s.port = intIn(body.port, 1024, 65535, 'Port');
               if (body.allowLan !== undefined) s.allowLan = !!body.allowLan;
               if (body.claudePath !== undefined) s.claudePath = String(body.claudePath).trim() || null;
+              if (body.autoUpdate !== undefined) rawCfg.autoUpdate = s.autoUpdate = !!body.autoUpdate;
+              if (body.workerDirs !== undefined) s.workerDirs = String(body.workerDirs).split(/\r?\n/).map((x) => x.trim().replace(/\\/g, '/')).filter(Boolean);
             }
           } catch (e) { return send(res, 400, { error: e.message }); }
           fs.copyFileSync(CONFIG_PATH, path.join(DATA_DIR, 'crew.config.before-settings.json'));
           fs.writeFileSync(CONFIG_PATH, JSON.stringify(raw, null, 2));
           return send(res, 200, { ok: true, needsRestart: true });
+        }
+        // Plugins switch: takes effect on the next agent run, no restart.
+        if (url.pathname === '/api/plugins') {
+          const id = String(body.id || '');
+          if (!pluginDir(id)) return send(res, 400, { error: 'Unknown plugin.' });
+          const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+          const s = raw.settings = raw.settings || {};
+          const set = new Set(Array.isArray(s.plugins) ? s.plugins : []);
+          if (body.on) set.add(id); else set.delete(id);
+          s.plugins = [...set].sort();
+          fs.writeFileSync(CONFIG_PATH, JSON.stringify(raw, null, 2));
+          settings.plugins = s.plugins;
+          return send(res, 200, { ok: true });
         }
         if (url.pathname === '/api/cloudflare' || url.pathname === '/api/cloudflare/check') {
           if (viaCloudflare || !isLocal(req) || req.headers['x-crew'] !== '1') return send(res, 403, { error: 'this PC only' });
@@ -2405,11 +2474,17 @@ ${fields.description}
         }
 
         // ---- agents: stop, reset, model
-        if ((mm = url.pathname.match(/^\/api\/agents\/([a-z0-9-]+)\/(stop|reset|model)$/)) && byId[mm[1]]) {
+        if ((mm = url.pathname.match(/^\/api\/agents\/([a-z0-9-]+)\/(stop|reset|model|effort)$/)) && byId[mm[1]]) {
           const a = byId[mm[1]];
           if (mm[2] === 'stop') stopWithSweep(a.id);
           else if (mm[2] === 'reset') resetAgent(a);
-          else {
+          else if (mm[2] === 'effort') {
+            const e = body.effort || null;
+            if (e && !EFFORT_CHOICES.includes(e)) return send(res, 400, { error: 'unknown effort' });
+            if (e) state.efforts[a.id] = e; else delete state.efforts[a.id];
+            saveState();
+            broadcastAgent(a);
+          } else {
             const choice = body.model || null;
             if (a.kind === 'api') {
               if (choice && !/^[\w./:-]{1,80}$/.test(choice)) return send(res, 400, { error: 'unknown model' });
@@ -2667,6 +2742,8 @@ function listen(server, port, host, what) {
   updater.start();
   pump(); // anything carried over from a restart
   if (rawCfg.presenceHub?.url) startPresenceClient(rawCfg.presenceHub);
+  // Just updated: if the hub doesn't hear from this new version within 3 minutes, go back to the old files.
+  if (updater.pending()) setTimeout(() => { if (updater.pending() && updater.rollback()) process.exit(0); }, 3 * 60e3).unref();
   console.log(`\n  Claude Crew is running: ${local}`);
   console.log(`  Claude Code: ${CLAUDE}`);
   for (const a of agents) console.log(`  ${a.missing ? '!!' : '  '} @${a.id.padEnd(12)} ${a.cwd}${a.missing ? '  (folder not found)' : ''}`);

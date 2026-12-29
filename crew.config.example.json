@@ -1,7 +1,7 @@
 {
   "settings": {
     "port": 7777,
-    "allowLan": false,
+    "allowLan": true,
     "userName": "You",
     "defaultAgent": "assistant",
     "maxHops": 12,
@@ -9,7 +9,10 @@
     "groupCaps": {},
     "permissionMode": "acceptEdits",
     "model": null,
-    "claudePath": null
+    "claudePath": null,
+    "plugins": [
+      "frontend-design"
+    ]
   },
   "cloudflare": {
     "enabled": false,

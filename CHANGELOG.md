@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.72.1
+- Workers update themselves from the hub when idle, with checks and automatic rollback
+- Update automatically setting
+- Machines shows updated X to Y
 ## 0.68.1
 - Publish scrub: keep private docs and names out of the public copy
 - Send tasks to paired machines: worker jobs, folder allowlist, results in chat
